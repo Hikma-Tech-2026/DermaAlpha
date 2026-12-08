@@ -56,6 +56,7 @@ function showScreen(n) {
   }
 
   AppState.currentScreen = n;
+  document.body.classList.toggle('on-landing', n === 1);
   next.classList.add('active');
   // Trigger transition on next frame
   requestAnimationFrame(() => {
@@ -63,6 +64,69 @@ function showScreen(n) {
   });
 
   window.scrollTo(0, 0);
+}
+
+// ── Theme (Dark / Light) ──────────────────────────────────────────────────────
+// The initial theme is applied by an inline script in <head>; this wires the
+// toggle buttons, saves the choice, and refreshes theme-dependent visuals.
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function getTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+
+function syncThemeButtons() {
+  const current = getTheme();
+  document.querySelectorAll('[data-theme-set]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.themeSet === current));
+  });
+}
+
+function setTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  try { localStorage.setItem('derma-theme', theme); } catch (e) { /* storage unavailable */ }
+  syncThemeButtons();
+  applyChartTheme();
+}
+
+function initThemeToggle() {
+  document.querySelectorAll('[data-theme-set]').forEach(btn => {
+    btn.addEventListener('click', () => setTheme(btn.dataset.themeSet));
+  });
+  syncThemeButtons();
+}
+
+function chartThemeColors() {
+  return {
+    line:      cssVar('--primary'),
+    fill:      cssVar('--primary-glow'),
+    grid:      cssVar('--border'),
+    ticks:     cssVar('--text-muted'),
+    tipBg:     cssVar('--bg-card'),
+    tipBorder: cssVar('--border'),
+    tipTitle:  cssVar('--text-label'),
+    tipBody:   cssVar('--text-main'),
+  };
+}
+
+function applyChartTheme() {
+  const chart = AppState.trendChart;
+  if (!chart) return;
+  const c = chartThemeColors();
+  const ds = chart.data.datasets[0];
+  ds.borderColor = c.line;
+  ds.backgroundColor = c.fill;
+  const tip = chart.options.plugins.tooltip;
+  tip.backgroundColor = c.tipBg; tip.borderColor = c.tipBorder;
+  tip.titleColor = c.tipTitle;   tip.bodyColor = c.tipBody;
+  ['x', 'y'].forEach(axis => {
+    chart.options.scales[axis].grid.color  = c.grid;
+    chart.options.scales[axis].ticks.color = c.ticks;
+  });
+  chart.update('none');
 }
 
 // ── Toast Notifications ───────────────────────────────────────────────────────
@@ -843,6 +907,7 @@ function renderTrendChart(conditionChain) {
   const labels   = chain.map(p => p.date ? p.date : '');
   const scores   = chain.map(p => parseFloat(p.severity || 5));
   const pointColors = scores.map(s => getSeverityColor(s));
+  const theme = chartThemeColors();
 
   AppState.trendChart = new Chart(canvas, {
     type: 'line',
@@ -851,8 +916,8 @@ function renderTrendChart(conditionChain) {
       datasets: [{
         label: 'Severity',
         data: scores,
-        borderColor: '#0ea5e9',
-        backgroundColor: 'rgba(14,165,233,0.08)',
+        borderColor: theme.line,
+        backgroundColor: theme.fill,
         pointBackgroundColor: pointColors,
         pointBorderColor: pointColors,
         pointRadius: 6,
@@ -867,11 +932,11 @@ function renderTrendChart(conditionChain) {
       plugins: {
         legend: { display: false },
         tooltip: {
-          backgroundColor: '#0c1a2e',
-          borderColor: '#1e3a5f',
+          backgroundColor: theme.tipBg,
+          borderColor: theme.tipBorder,
           borderWidth: 1,
-          titleColor: '#7dd3fc',
-          bodyColor: '#e2e8f0',
+          titleColor: theme.tipTitle,
+          bodyColor: theme.tipBody,
           callbacks: {
             title: ctx => `Encounter: ${ctx[0].label}`,
             label: ctx => `Severity: ${ctx.parsed.y.toFixed(1)} / 10 — ${getSeverityLabel(ctx.parsed.y)}`,
@@ -880,14 +945,14 @@ function renderTrendChart(conditionChain) {
       },
       scales: {
         x: {
-          grid: { color: '#1e3a5f' },
-          ticks: { color: '#64748b', font: { size: 11 } },
+          grid: { color: theme.grid },
+          ticks: { color: theme.ticks, font: { size: 11 } },
         },
         y: {
           min: 0, max: 10,
-          grid: { color: '#1e3a5f' },
+          grid: { color: theme.grid },
           ticks: {
-            color: '#64748b',
+            color: theme.ticks,
             font: { size: 11 },
             callback: v => `${v}`,
             stepSize: 2,
@@ -1615,6 +1680,7 @@ function initAvatarPanel() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', () => {
+  initThemeToggle();
   initScreen1();
   initScreen2();
   initHistorySidebar();
