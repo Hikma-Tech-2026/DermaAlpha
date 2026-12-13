@@ -4,9 +4,10 @@ agent/visual_embedder.py — BioMedCLIP visual embedding for skin lesion images.
 Uses Microsoft's BiomedCLIP model trained on 15M biomedical image-text pairs
 from PubMed to produce a 512-dim visual fingerprint for each uploaded image.
 
-These fingerprints are stored in Pinecone alongside text embeddings.
-On return visits, cosine similarity between fingerprints measures objective
-visual change — independent of what the LLM or patient says.
+On return visits the fingerprint is used for one thing: to warn when the old and
+new photos look too different to compare (for example a different body area).
+It does NOT measure whether the skin improved; the vision LLM judges that by
+looking at both photos.
 """
 
 import base64
@@ -17,18 +18,13 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 # BioMedCLIP model identifier on HuggingFace / OpenCLIP hub
-_BIOMEDCLIP_MODEL  = "hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_L_14"
+_BIOMEDCLIP_MODEL  = "hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"
 _BIOMEDCLIP_DIM    = 512   # output embedding dimension
 
-# Thresholds for interpreting cosine similarity
-# (1.0 = identical, 0.0 = completely different)
-SIMILARITY_HIGH   = 0.80   # visually similar   → likely same lesion, little change
-SIMILARITY_MEDIUM = 0.55   # moderate change    → noticeable difference
-# below 0.55 = HIGH visual change
-
-# Contradiction: improvement in severity but high visual change
-CONTRADICTION_SEVERITY_IMPROVEMENT = 0.5   # severity must drop by this fraction
-CONTRADICTION_VISUAL_CHANGE        = 0.45  # visual change must exceed this
+# Below this cosine similarity, two photos may not show the same thing.
+# Provisional: in a small informal check, pairs of facial skin photos scored 0.74
+# or more, and unrelated images 0.44 or less. Re-tune it on real follow-up photos.
+MIN_COMPARABLE_SIMILARITY = 0.55
 
 
 class VisualEmbedder:
@@ -63,7 +59,7 @@ class VisualEmbedder:
             logger.info("BioMedCLIP ready (dim=%d).", _BIOMEDCLIP_DIM)
 
         except Exception as e:
-            logger.warning(
+            logger.error(
                 "BioMedCLIP failed to load (%s). "
                 "Visual similarity comparison will be skipped.",
                 e,
@@ -120,53 +116,6 @@ class VisualEmbedder:
         return float(sum(a * b for a, b in zip(vec_a, vec_b)))
 
     @staticmethod
-    def interpret_similarity(similarity: float) -> str:
-        """Return a human-readable label for a similarity score."""
-        if similarity >= SIMILARITY_HIGH:
-            return "LOW"       # low visual change
-        if similarity >= SIMILARITY_MEDIUM:
-            return "MODERATE"
-        return "HIGH"          # high visual change
-
-    @staticmethod
-    def detect_contradiction(
-        similarity: float,
-        previous_severity: float,
-        current_severity: float,
-    ) -> Optional[str]:
-        """
-        Return a contradiction warning string if severity and visual signals
-        disagree, or None if they are consistent.
-
-        Cases:
-        - Severity improved significantly BUT visual change is high
-          → possible different area photographed / actual worsening masked
-        - Severity worsened BUT visual change is low
-          → possible same lesion but patient reports worse symptoms
-        """
-        severity_delta = current_severity - previous_severity
-        visual_change  = 1.0 - similarity
-
-        # Case 1: severity improved but image looks very different
-        if (severity_delta <= -CONTRADICTION_SEVERITY_IMPROVEMENT * previous_severity
-                and visual_change >= CONTRADICTION_VISUAL_CHANGE):
-            return (
-                f"CONTRADICTION DETECTED: Severity score improved "
-                f"({previous_severity:.1f} → {current_severity:.1f}) but visual "
-                f"appearance changed significantly (similarity={similarity:.2f}). "
-                f"Possible causes: different lesion area photographed, new lesion "
-                f"development, or under-reported worsening. Investigate carefully."
-            )
-
-        # Case 2: severity worsened but image looks almost the same
-        if (severity_delta >= CONTRADICTION_SEVERITY_IMPROVEMENT * previous_severity
-                and visual_change < (1.0 - SIMILARITY_HIGH)):
-            return (
-                f"MILD CONTRADICTION: Severity score worsened "
-                f"({previous_severity:.1f} → {current_severity:.1f}) but visual "
-                f"appearance is largely unchanged (similarity={similarity:.2f}). "
-                f"Possible causes: increased symptoms without visible change "
-                f"(itch, pain) or early-stage progression not yet visible."
-            )
-
-        return None
+    def looks_comparable(similarity: float) -> bool:
+        """False if the two photos are probably not of the same area."""
+        return similarity >= MIN_COMPARABLE_SIMILARITY

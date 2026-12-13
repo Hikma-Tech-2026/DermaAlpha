@@ -6,7 +6,7 @@ import base64
 import io
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 MAX_FILE_SIZE_MB = 15
@@ -55,6 +55,9 @@ def load_and_encode_image(path: str, max_dim: int = 896) -> tuple[str, str]:
                  if either dimension exceeds this value.
     """
     with Image.open(path) as img:
+        # Phones store rotation as a flag; apply it so every photo is upright
+        img = ImageOps.exif_transpose(img)
+
         # Normalize to RGB (handles RGBA, palette, grayscale)
         if img.mode != "RGB":
             img = img.convert("RGB")

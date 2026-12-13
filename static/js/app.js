@@ -444,6 +444,7 @@ function clearImage() {
   if (preview.src) URL.revokeObjectURL(preview.src);
   preview.src = '';
   $('image-input').value = '';
+  $('save-photo-input').checked = false;   // consent applies to one photo only
   $('drop-zone-content').style.display = 'block';
   $('image-preview-wrapper').style.display = 'none';
   $('drop-zone').classList.remove('has-file');
@@ -530,6 +531,7 @@ async function submitAnalysis() {
   formData.append('medical_history', medHistory);
   if (AppState.selectedImageFile) {
     formData.append('image', AppState.selectedImageFile);
+    formData.append('save_photo', String($('save-photo-input').checked));
   }
 
   try {
@@ -552,6 +554,9 @@ async function submitAnalysis() {
 
     populateResults(data);
     showScreen(4);
+    if (AppState.selectedImageFile && $('save-photo-input').checked && !data.photo_saved) {
+      showToast('Your results are ready, but the photo could not be saved for next time.', 'error');
+    }
     AppState.historyLoaded = false; // reset so history reloads for next open
 
   } catch (err) {
@@ -587,9 +592,6 @@ function populateResults(data) {
   updateSeverityGauge(data.severity_score);
   $('gauge-label-text').textContent  = `${data.severity_score.toFixed(1)} / 10`;
   $('gauge-severity-level').textContent = getSeverityLabel(data.severity_score);
-
-  // Classifier predictions (new)
-  renderClassifierPredictions(data.lesion_classification);
 
   // Narrative
   renderNarrative($('narrative-text'), data.narrative);
@@ -758,105 +760,56 @@ function renderProgressSection(data) {
   // Progress narrative
   renderNarrative($('progress-narrative'), data.progress_note);
 
-  // Visual similarity panel
-  renderVisualSimilarity(data.visual_similarity);
+  renderPhotoComparison(data);
 }
 
-// ── Visual Similarity Panel ───────────────────────────────────────────────────
+// ── Photo Comparison Panel ────────────────────────────────────────────────────
 
-function renderVisualSimilarity(visualSimilarity) {
-  const panel = $('visual-similarity-panel');
-  if (!panel) return;
-
-  if (!visualSimilarity || visualSimilarity.score == null) {
+function renderPhotoComparison(data) {
+  const panel = $('photo-comparison-panel');
+  if (!data.has_photo) {
     panel.style.display = 'none';
     return;
   }
-
   panel.style.display = 'block';
 
-  const score = visualSimilarity.score;           // 0.0 → 1.0
-  const change = visualSimilarity.change;         // "LOW" | "MODERATE" | "HIGH"
-  const contradiction = visualSimilarity.contradiction;
+  const pc      = data.photo_comparison;
+  const verdict = $('photo-comparison-verdict');
+  const warning = $('photo-comparison-warning');
 
-  // Score display
-  $('visual-sim-score').textContent = `${(score * 100).toFixed(1)}%`;
-
-  // Progress bar (similarity = bar fill)
-  const bar = $('visual-sim-bar');
-  bar.style.width = `${(score * 100).toFixed(1)}%`;
-
-  // Color: high similarity = green, low = red
-  const barColor = score >= 0.80 ? '#10b981'
-                 : score >= 0.55 ? '#f59e0b'
-                 : '#ef4444';
-  bar.style.background = barColor;
-
-  // Change label badge
-  const changeTag = $('visual-sim-change-label');
-  const changeMap = {
-    LOW:      { text: 'LOW CHANGE',      cls: 'visual-change--low'      },
-    MODERATE: { text: 'MODERATE CHANGE', cls: 'visual-change--moderate' },
-    HIGH:     { text: 'HIGH CHANGE',     cls: 'visual-change--high'     },
-  };
-  const cm = changeMap[change] || { text: change, cls: '' };
-  changeTag.textContent = cm.text;
-  changeTag.className = `visual-sim-change-tag ${cm.cls}`;
-
-  // Contradiction box
-  const contBox = $('visual-contradiction-box');
-  if (contradiction) {
-    contBox.style.display = 'block';
-    contBox.textContent = '⚠ ' + contradiction;
-  } else {
-    contBox.style.display = 'none';
-  }
-}
-
-// ── Classifier Predictions ────────────────────────────────────────────────────
-
-function renderClassifierPredictions(lc) {
-  const card = $('classifier-card');
-  const container = $('classifier-predictions');
-  if (!card || !container) return;
-
-  if (!lc || !lc.predictions || !lc.predictions.length) {
-    card.style.display = 'none';
+  if (!pc) {
+    $('photo-comparison-date').textContent = 'Not compared';
+    $('photo-comparison-changes').textContent =
+      'There was no saved photo from an earlier visit to compare with.';
+    verdict.style.display = 'none';
+    warning.style.display = 'none';
     return;
   }
 
-  card.style.display = 'block';
-  container.innerHTML = '';
+  const labels = {
+    better:         { text: 'LOOKS BETTER',      cls: 'visual-change--low' },
+    same:           { text: 'NO CLEAR CHANGE',   cls: '' },
+    worse:          { text: 'LOOKS WORSE',       cls: 'visual-change--high' },
+    cannot_compare: { text: 'COULD NOT COMPARE', cls: 'visual-change--moderate' },
+  };
+  const label = labels[pc.verdict] || labels.cannot_compare;
 
-  lc.predictions.forEach((pred, i) => {
-    const bar = document.createElement('div');
-    bar.className = 'classifier-bar';
+  $('photo-comparison-date').textContent = `Today vs ${formatDate(pc.previous_date)}`;
+  verdict.textContent = label.text;
+  verdict.className = `visual-sim-change-tag ${label.cls}`;
+  verdict.style.display = '';
+  $('photo-comparison-changes').textContent =
+    pc.changes || (pc.verdict === 'cannot_compare' ? 'The AI could not compare these photos.' : '');
 
-    const row = document.createElement('div');
-    row.className = 'classifier-bar-row';
-
-    const label = document.createElement('span');
-    label.className = 'classifier-label' + (i === 0 ? ' classifier-label--top' : '');
-    label.textContent = pred.label;
-
-    const score = document.createElement('span');
-    score.className = 'classifier-score';
-    score.textContent = `${pred.score}%`;
-
-    row.appendChild(label);
-    row.appendChild(score);
-
-    const track = document.createElement('div');
-    track.className = 'classifier-track';
-    const fill = document.createElement('div');
-    fill.className = 'classifier-fill' + (i === 0 ? ' classifier-fill--top' : '');
-    fill.style.width = `${Math.min(pred.score, 100)}%`;
-    track.appendChild(fill);
-
-    bar.appendChild(row);
-    bar.appendChild(track);
-    container.appendChild(bar);
-  });
+  const warnings = [];
+  if (pc.possibly_mismatched) {
+    warnings.push('These photos may not show the same area. For a fair comparison, retake the photo from the same angle and distance as last time.');
+  }
+  if (pc.conflicts_with_score) {
+    warnings.push('The photos and the severity score point in opposite directions. Please check with a dermatologist.');
+  }
+  warning.textContent = warnings.map(w => '⚠ ' + w).join(' ');
+  warning.style.display = warnings.length ? 'block' : 'none';
 }
 
 // ── Medications ───────────────────────────────────────────────────────────────
@@ -1228,6 +1181,7 @@ const AvatarSpeaker = (() => {
   let _aborted    = false;  // set true on stop/pause to prevent auto-advance
   let _cache      = {};     // pre-fetched blob URLs keyed by section index
   let _unlocked   = false;  // true after user gesture unlocked audio
+  let _voiceError = false;  // true when the last speech request failed
 
   // ── Mouth morph (CSS fallback since Streamoji has no blend shapes) ───────────
   let _mouthRaf = null;
@@ -1273,6 +1227,8 @@ const AvatarSpeaker = (() => {
         label.textContent = _sections[_currentIdx].title;
       } else if (!_isPlaying && _currentIdx >= _sections.length && _sections.length > 0) {
         label.textContent = 'All sections complete';
+      } else if (_voiceError) {
+        label.textContent = 'Voice unavailable, press play to retry';
       } else {
         label.textContent = 'Ready to speak';
       }
@@ -1331,6 +1287,8 @@ const AvatarSpeaker = (() => {
   // ── Audio helpers ────────────────────────────────────────────────────────────
   function _stopAudio() {
     if (_audio) {
+      // Clearing src fires an error event; detach so it can't reset the next section
+      _audio.onended = _audio.onerror = null;
       _audio.pause();
       _audio.src = '';
       _audio = null;
@@ -1403,8 +1361,11 @@ const AvatarSpeaker = (() => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
         _cache[_currentIdx] = URL.createObjectURL(blob);
+        _voiceError = false;
+        _updateUI();
       } catch (err) {
         console.warn('[AvatarSpeaker] fetch error:', err.message);
+        _voiceError = true;
         _isPlaying = false;
         _updateUI();
         return;
@@ -1414,7 +1375,8 @@ const AvatarSpeaker = (() => {
     if (_aborted) { _isPlaying = false; _updateUI(); return; }
 
     _stopAudio();
-    _audio = new Audio(_cache[_currentIdx]);
+    const audio = new Audio(_cache[_currentIdx]);
+    _audio = audio;
 
     _audio.onended = () => {
       _audio = null;
@@ -1435,7 +1397,8 @@ const AvatarSpeaker = (() => {
       _updateUI();
     };
 
-    _audio.play().catch(err => {
+    audio.play().catch(err => {
+      if (_audio !== audio) return;   // skipped or stopped; a newer clip may be playing
       console.warn('[AvatarSpeaker] play() blocked:', err.message);
       _isPlaying = false;
       _updateUI();
@@ -1459,6 +1422,7 @@ const AvatarSpeaker = (() => {
       _currentIdx = -1;
       _isPlaying  = false;
       _aborted    = false;
+      _voiceError = false;
       _buildStepDots();
       _updateUI();
       // Pre-fetch all audio in background so Play button responds instantly

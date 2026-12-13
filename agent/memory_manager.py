@@ -267,13 +267,25 @@ class MemoryManager:
 
     # ── Query ─────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _encounter_filter(patient_id: str) -> dict:
+        """
+        Match a patient's encounter records only. Image vectors share the index
+        and the patient_id but have no encounter_timestamp, so requiring one
+        keeps them out of the patient's history.
+        """
+        return {
+            "patient_id": {"$eq": patient_id},
+            "encounter_timestamp": {"$gt": 0},
+        }
+
     def patient_exists(self, patient_id: str) -> bool:
         """Return True if the patient has at least one encounter on record."""
         zero_vector = [0.0] * self.settings.embedding_dim
         results = self.index.query(
             vector=zero_vector,
             top_k=1,
-            filter={"patient_id": {"$eq": patient_id}},
+            filter=self._encounter_filter(patient_id),
             include_metadata=False,
         )
         return len(results.matches) > 0
@@ -304,7 +316,7 @@ class MemoryManager:
         results = self.index.query(
             vector=query_embedding,
             top_k=top_k,
-            filter={"patient_id": {"$eq": patient_id}},
+            filter=self._encounter_filter(patient_id),
             include_metadata=True,
         )
 
@@ -318,29 +330,29 @@ class MemoryManager:
         encounters.sort(key=lambda e: e.encounter_timestamp, reverse=True)
         return encounters
 
-    def get_latest_encounter(self, patient_id: str) -> Optional[EncounterRecord]:
+    def get_recent_encounters(self, patient_id: str) -> list[EncounterRecord]:
         """
-        Return the single most recent encounter for a patient, regardless of
+        Return up to 50 of a patient's encounters, newest first, regardless of
         similarity to the current complaint.
         """
-        # Fetch a generous batch sorted by recency
         zero_vector = [0.0] * self.settings.embedding_dim
         results = self.index.query(
             vector=zero_vector,
             top_k=50,
-            filter={"patient_id": {"$eq": patient_id}},
+            filter=self._encounter_filter(patient_id),
             include_metadata=True,
         )
-
-        if not results.matches:
-            return None
-
         encounters = [
             EncounterRecord.from_pinecone_metadata(m.metadata)
             for m in results.matches
         ]
         encounters.sort(key=lambda e: e.encounter_timestamp, reverse=True)
-        return encounters[0]
+        return encounters
+
+    def get_latest_encounter(self, patient_id: str) -> Optional[EncounterRecord]:
+        """Return the single most recent encounter for a patient, if any."""
+        encounters = self.get_recent_encounters(patient_id)
+        return encounters[0] if encounters else None
 
     def get_all_encounters(self, patient_id: str) -> list[EncounterRecord]:
         """Return all encounters for a patient, sorted by recency."""
@@ -397,7 +409,7 @@ class MemoryManager:
         results = self.index.query(
             vector=zero_vector,
             top_k=top_k,
-            filter={"patient_id": {"$eq": patient_id}},
+            filter=self._encounter_filter(patient_id),
             include_metadata=True,
         )
 

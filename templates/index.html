@@ -297,7 +297,7 @@
           <li>
             <span class="lp-gap-key">Longitudinal imaging</span>
             <span class="lp-gap-arrow" aria-hidden="true">&rarr;</span>
-            <span>Each follow-up photo is compared with earlier visits</span>
+            <span>Each follow-up photo is compared with your last saved photo</span>
           </li>
           <li>
             <span class="lp-gap-key">Medication logs</span>
@@ -352,7 +352,7 @@
         <li>
           <span class="lp-step-num">3</span>
           <h3>Come back to track progress</h3>
-          <p>Use your Patient ID on later visits. DermaAlpha compares new photos with earlier ones.</p>
+          <p>Use your Patient ID on later visits. If you chose to save your photo, DermaAlpha compares it with your new one.</p>
         </li>
       </ol>
     </section>
@@ -421,8 +421,16 @@
 
               <p class="text-xs text-muted" style="margin-top:10px; line-height:1.6;">
                 For best results, use a clear, well-lit close-up photo of the affected area.
-                Image is sent securely and not stored permanently.
+                Your photo is sent to Google Gemini for analysis.
               </p>
+              <label class="photo-consent" for="save-photo-input">
+                <input type="checkbox" id="save-photo-input">
+                <span>
+                  <strong>Save this photo to compare at my next visit</strong> (optional).
+                  It is stored on the DermaAlpha server and sent to Gemini again with your
+                  next photo. If you leave this unticked, DermaAlpha does not keep it.
+                </span>
+              </label>
             </div>
 
             <!-- Tips card -->
@@ -804,21 +812,6 @@
             </div>
           </div>
 
-          <!-- Lesion Classifier Card (shown only when classifier ran) -->
-          <div id="classifier-card" class="card classifier-card" style="display:none; margin-bottom:20px;">
-            <div class="card__title">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/>
-                <path d="M11 8v6M8 11h6"/>
-              </svg>
-              AI Pre-Classifier
-              <span class="classifier-badge">VISION MODEL</span>
-            </div>
-            <div id="classifier-predictions" class="classifier-predictions"></div>
-            <p class="text-xs text-muted" style="margin-top:8px; line-height:1.6;">
-              Automated visual pre-screening — used as a hint to guide the LLM. Not a clinical diagnosis.
-            </p>
-          </div>
 
           <!-- Narrative Card -->
           <div class="card narrative-card stack--lg" style="margin-bottom:20px;">
@@ -893,28 +886,22 @@
 
               <div id="progress-narrative" class="narrative-card"></div>
 
-              <!-- Visual Similarity Panel -->
-              <div id="visual-similarity-panel" style="display:none; margin-top:16px;">
+              <!-- Photo Comparison Panel -->
+              <div id="photo-comparison-panel" style="display:none; margin-top:16px;">
                 <div class="visual-sim-header">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/>
                     <polyline points="21 15 16 10 5 21"/>
                   </svg>
-                  Visual Image Comparison
-                  <span class="classifier-badge">BIOMEDCLIP</span>
+                  Photo Comparison
                 </div>
                 <div class="visual-sim-body">
                   <div class="visual-sim-row">
-                    <span class="visual-sim-label">Image Similarity</span>
-                    <span id="visual-sim-score" class="visual-sim-value">—</span>
+                    <span id="photo-comparison-date" class="visual-sim-label"></span>
+                    <span id="photo-comparison-verdict" class="visual-sim-change-tag"></span>
                   </div>
-                  <div class="visual-sim-track-wrap">
-                    <div class="visual-sim-track">
-                      <div id="visual-sim-bar" class="visual-sim-bar"></div>
-                    </div>
-                    <span id="visual-sim-change-label" class="visual-sim-change-tag">—</span>
-                  </div>
-                  <div id="visual-contradiction-box" class="visual-contradiction" style="display:none;"></div>
+                  <p id="photo-comparison-changes" class="text-sm"></p>
+                  <div id="photo-comparison-warning" class="visual-contradiction" style="display:none;"></div>
                 </div>
               </div>
 

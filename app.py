@@ -6,7 +6,10 @@ Serves the SPA frontend and exposes JSON API endpoints for the agent.
 import logging
 import os
 import tempfile
+import threading
+import time
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
@@ -19,43 +22,76 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB upload limit
 
-# ── Lazy-initialised singletons ───────────────────────────────────────────────
+# ── Shared services ───────────────────────────────────────────────────────────
+# Loading these takes 20+ seconds, so start_warm_up() does it in the background
+# when the server starts. The locks make a request that arrives early wait for
+# that load instead of starting a second one.
 _analyzer = None
 _memory = None
-_classifier = None    # LesionClassifier — None if model unavailable
-_visual_embedder = None  # VisualEmbedder (BioMedCLIP) — None if unavailable
+_visual_embedder = None  # VisualEmbedder (BioMedCLIP)
+
+_services_lock = threading.Lock()
+_embedder_lock = threading.Lock()
+_warm_up_lock = threading.Lock()
+_warm_up_thread = None
+_warm_up_failed = False
 
 
 def get_services():
     """Return (analyzer, memory), initialising them on first call."""
-    global _analyzer, _memory
-    from config import settings
-    from agent.medical_analyzer import MedicalAnalyzer
-    from agent.memory_manager import MemoryManager
+    global _analyzer, _memory, _warm_up_failed
+    with _services_lock:
+        if _analyzer is None or _memory is None:
+            from config import settings
+            from agent.medical_analyzer import MedicalAnalyzer
+            from agent.memory_manager import MemoryManager
 
-    if _analyzer is None:
-        _analyzer = MedicalAnalyzer(settings)
-    if _memory is None:
-        _memory = MemoryManager(settings)
-    return _analyzer, _memory
-
-
-def get_classifier():
-    """Return LesionClassifier singleton (lazy, never raises)."""
-    global _classifier
-    if _classifier is None:
-        from agent.lesion_classifier import LesionClassifier
-        _classifier = LesionClassifier()
-    return _classifier
+            if _analyzer is None:
+                _analyzer = MedicalAnalyzer(settings)
+            if _memory is None:
+                _memory = MemoryManager(settings)
+            _warm_up_failed = False
+        return _analyzer, _memory
 
 
 def get_visual_embedder():
-    """Return VisualEmbedder singleton (lazy, never raises)."""
+    """Return the VisualEmbedder singleton, loading it on first call."""
     global _visual_embedder
-    if _visual_embedder is None:
-        from agent.visual_embedder import VisualEmbedder
-        _visual_embedder = VisualEmbedder()
-    return _visual_embedder
+    with _embedder_lock:
+        if _visual_embedder is None:
+            from agent.visual_embedder import VisualEmbedder
+            _visual_embedder = VisualEmbedder()
+        return _visual_embedder
+
+
+def _warm_up():
+    """Load every model once so that no user request has to wait for it."""
+    global _warm_up_failed
+    started = time.perf_counter()
+    try:
+        _, memory = get_services()
+        memory.embed_text("warm-up")  # the first encode is much slower than the rest
+    except Exception:
+        _warm_up_failed = True
+        logger.exception("Warm-up failed; the next request will retry")
+        return
+
+    try:
+        get_visual_embedder()
+    except Exception:
+        logger.exception("Visual embedder warm-up failed")
+    logger.info("Warm-up finished in %.1fs", time.perf_counter() - started)
+
+
+def start_warm_up():
+    """Start loading the models in a background thread (at most once)."""
+    global _warm_up_thread
+    with _warm_up_lock:
+        if _warm_up_thread is None:
+            _warm_up_thread = threading.Thread(
+                target=_warm_up, name="warm-up", daemon=True
+            )
+            _warm_up_thread.start()
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -75,12 +111,17 @@ def check_patient():
     data = request.get_json(silent=True) or {}
     raw_id = (data.get("patient_id") or "").strip().upper()
 
-    try:
-        _, memory = get_services()
-    except Exception as e:
-        return jsonify({"error": "Service initialisation failed", "detail": str(e)}), 503
+    is_new = not raw_id or raw_id in {"NEW", "N"}
 
-    if not raw_id or raw_id in {"NEW", "N"}:
+    # A new patient only needs a fresh ID, so don't make them wait for the models.
+    # If start-up already failed, report it now rather than after the intake form.
+    if not is_new or _warm_up_failed:
+        try:
+            _, memory = get_services()
+        except Exception as e:
+            return jsonify({"error": "Service initialisation failed", "detail": str(e)}), 503
+
+    if is_new:
         patient_id = f"PT-{uuid.uuid4().hex[:6].upper()}"
         return jsonify({"patient_id": patient_id, "is_new": True, "exists": False})
 
@@ -97,20 +138,9 @@ def check_patient():
 def analyze():
     """
     Run a full dermatology analysis and save the encounter to Pinecone.
-    Input: multipart/form-data  (patient_id, complaint, medical_history?, image?)
+    Input: multipart/form-data  (patient_id, complaint, medical_history?, image?, save_photo?)
     Returns: full analysis JSON
     """
-    from config import settings
-    from agent.memory_manager import EncounterRecord, MemoryManager
-    from agent.prompts import (
-        build_first_encounter_prompt,
-        build_follow_up_prompt,
-        build_progress_comparison_prompt,
-        compute_clinical_diff,
-        VisualDiff,
-    )
-    from utils.image_utils import load_and_encode_image
-
     patient_id = (request.form.get("patient_id") or "").strip().upper()
     complaint = (request.form.get("complaint") or "").strip()
     medical_history = (request.form.get("medical_history") or "").strip()
@@ -124,6 +154,22 @@ def analyze():
         analyzer, memory = get_services()
     except Exception as e:
         return jsonify({"error": "Service initialisation failed", "detail": str(e)}), 503
+
+    # Imported after get_services() so they never race the warm-up thread's imports
+    from config import settings
+    from agent.memory_manager import EncounterRecord, MemoryManager
+    from agent.prompts import (
+        build_first_encounter_prompt,
+        build_follow_up_prompt,
+        build_progress_comparison_prompt,
+        compute_clinical_diff,
+        PhotoComparison,
+    )
+    from utils.image_utils import load_and_encode_image
+    from utils.photo_store import PhotoStore
+
+    photo_store = PhotoStore(settings.patient_photo_dir)
+    save_photo = request.form.get("save_photo") == "true"   # patient's consent
 
     # ── Handle image upload ───────────────────────────────────────────────────
     image_data_uri = None
@@ -146,14 +192,6 @@ def analyze():
                 tmp_path, max_dim=settings.max_image_dim
             )
 
-        # ── Run lesion classifier (best-effort, non-blocking) ─────────────────
-        lesion_classification = None
-        if image_data_uri:
-            try:
-                lesion_classification = get_classifier().classify(image_data_uri)
-            except Exception as e:
-                logger.warning("Lesion classifier skipped: %s", e)
-
         # ── Generate BioMedCLIP visual fingerprint (best-effort) ──────────────
         current_image_vector = None
         if image_data_uri:
@@ -173,7 +211,37 @@ def analyze():
                 current_complaint=complaint,
                 top_k=settings.max_retrieved_encounters,
             )
-            latest_encounter = memory.get_latest_encounter(patient_id)
+            recent_encounters = memory.get_recent_encounters(patient_id)
+            latest_encounter = recent_encounters[0] if recent_encounters else None
+
+        # ── Find the most recent saved photo to compare with ──────────────────
+        photo_comparison = None
+        photo_encounter = None      # the earlier visit that photo belongs to
+        previous_image_data_uri = None
+
+        if image_data_uri and not is_first_encounter and analyzer.supports_photo_comparison:
+            for enc in recent_encounters:
+                try:
+                    previous_image_data_uri = photo_store.load(patient_id, enc.encounter_id)
+                except OSError as e:
+                    logger.warning("Could not read photo for %s: %s", enc.encounter_id, e)
+                if previous_image_data_uri:
+                    photo_encounter = enc
+                    break
+
+        if photo_encounter:
+            photo_comparison = PhotoComparison(previous_date=photo_encounter.encounter_date)
+            # BioMedCLIP only checks that the two photos look comparable (best-effort)
+            previous_image_vector = memory.get_image_vector(
+                patient_id, photo_encounter.encounter_id
+            )
+            if current_image_vector and previous_image_vector:
+                embedder = get_visual_embedder()
+                similarity = embedder.cosine_similarity(
+                    current_image_vector, previous_image_vector
+                )
+                photo_comparison.similarity = round(similarity, 3)
+                photo_comparison.possibly_mismatched = not embedder.looks_comparable(similarity)
 
         # ── Build prompt and analyse ──────────────────────────────────────────
         if is_first_encounter:
@@ -181,24 +249,41 @@ def analyze():
                 complaint=complaint,
                 medical_history=medical_history or "Not provided.",
                 has_image=image_data_uri is not None,
-                classifier_result=lesion_classification,
             )
         else:
             prompt = build_follow_up_prompt(
                 complaint=complaint,
                 past_encounters=past_encounters,
                 has_image=image_data_uri is not None,
-                classifier_result=lesion_classification,
                 latest_treatment=latest_encounter.treatment_plan if latest_encounter else None,
+                photo_comparison=photo_comparison,
             )
 
-        analysis = analyzer.analyze(prompt=prompt, image_data_uri=image_data_uri, max_new_tokens=4096)
+        analysis = analyzer.analyze(
+            prompt=prompt,
+            image_data_uri=image_data_uri,
+            max_new_tokens=4096,
+            previous_image_data_uri=previous_image_data_uri,
+        )
+
+        if photo_comparison:
+            if not analysis.photo_verdict:
+                logger.warning("The model did not return a usable photo_verdict")
+            photo_comparison.add_verdict(
+                analysis.photo_verdict,
+                analysis.photo_changes,
+                previous_severity=photo_encounter.severity_score,
+                current_severity=analysis.severity_score,
+            )
+            logger.info(
+                "Photo comparison with %s: %s | similarity=%s",
+                photo_encounter.encounter_id, photo_comparison.verdict, photo_comparison.similarity,
+            )
 
         # ── Progress comparison (follow-up only) ──────────────────────────────
         progress_note = ""
         previous_severity = None
         condition_chain = []
-        visual_diff = None
 
         if not is_first_encounter and latest_encounter:
             previous_severity = latest_encounter.severity_score
@@ -216,46 +301,11 @@ def analyze():
                 encounter_count=len(condition_chain) if condition_chain else len(past_encounters),
             )
 
-            # ── Visual similarity diff (BioMedCLIP) ──────────────────────────
-            visual_diff = None
-            if current_image_vector is not None and latest_encounter.has_image:
-                try:
-                    from agent.visual_embedder import VisualEmbedder
-                    embedder = get_visual_embedder()
-
-                    prev_image_vector = memory.get_image_vector(
-                        patient_id=patient_id,
-                        encounter_id=latest_encounter.encounter_id,
-                    )
-
-                    if prev_image_vector is not None:
-                        similarity  = embedder.cosine_similarity(
-                            current_image_vector, prev_image_vector
-                        )
-                        change_label = embedder.interpret_similarity(similarity)
-                        contradiction = embedder.detect_contradiction(
-                            similarity,
-                            previous_severity=latest_encounter.severity_score,
-                            current_severity=analysis.severity_score,
-                        )
-                        visual_diff = VisualDiff(
-                            similarity=round(similarity, 4),
-                            visual_change=round(1.0 - similarity, 4),
-                            change_label=change_label,
-                            contradiction=contradiction,
-                        )
-                        logger.info(
-                            "Visual similarity: %.3f (%s) | contradiction: %s",
-                            similarity, change_label, contradiction is not None,
-                        )
-                except Exception as e:
-                    logger.warning("Visual diff skipped: %s", e)
-
             progress_prompt = build_progress_comparison_prompt(
                 previous_encounter=latest_encounter,
                 current_analysis=analysis,
                 clinical_diff=diff,
-                visual_diff=visual_diff,
+                photo_comparison=photo_comparison,
             )
             prog_result = analyzer.analyze(
                 prompt=progress_prompt,
@@ -284,13 +334,23 @@ def analyze():
             diagnosis_summary=analysis.diagnosis + ". " + analysis.raw_text[:600],
             treatment_plan=analysis.treatment_plan,
             drug_tags=drug_tags,
-            image_vector=current_image_vector,   # BioMedCLIP fingerprint
+            # The fingerprint is derived from the photo, so it needs the same consent
+            image_vector=current_image_vector if save_photo else None,
             is_first_encounter=is_first_encounter,
             follow_up_of=(
                 latest_encounter.encounter_id if latest_encounter else None
             ),
         )
         memory.upsert_encounter(record)
+
+        # ── Keep the photo for next time, only if the patient agreed ──────────
+        photo_saved = False
+        if image_data_uri and save_photo:
+            try:
+                photo_store.save(patient_id, encounter_id, image_data_uri)
+                photo_saved = True
+            except (OSError, ValueError) as e:
+                logger.error("Could not save photo for %s: %s", encounter_id, e)
 
         # ── Build response ────────────────────────────────────────────────────
         narrative = analysis.raw_text
@@ -349,12 +409,9 @@ def analyze():
                 "progress_note": progress_note,
                 "past_encounters_count": len(past_encounters),
                 "condition_chain_count": len(condition_chain),
-                "lesion_classification": lesion_classification,
-                "visual_similarity": {
-                    "score":        round(visual_diff.similarity, 3),
-                    "change":       visual_diff.change_label,
-                    "contradiction": visual_diff.contradiction,
-                } if visual_diff else None,
+                "has_photo": image_data_uri is not None,
+                "photo_saved": photo_saved,
+                "photo_comparison": asdict(photo_comparison) if photo_comparison else None,
                 "past_encounters": [
                     {
                         "encounter_id": enc.encounter_id,
@@ -454,7 +511,6 @@ def download_report(patient_id, encounter_id):
             "progress":           progress_label,
             "progress_note":      narrative_text if not enc.is_first_encounter else "",
             "previous_severity":  previous_severity,
-            "lesion_classification": None,
         }
 
         pdf_bytes = generate_encounter_pdf(report_data)
@@ -560,5 +616,17 @@ def tts():
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv()
     logging.basicConfig(level=logging.INFO)
-    app.run(debug=True, port=5000, host="0.0.0.0")
+
+    debug = os.getenv("FLASK_DEBUG", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+    # In debug mode Flask runs this file twice: a file watcher and the real server.
+    # Only the real server should load the models.
+    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        start_warm_up()
+
+    # Flask's debugger can run code on this machine, so never expose it to the network.
+    app.run(debug=debug, port=5000, host="127.0.0.1" if debug else "0.0.0.0")

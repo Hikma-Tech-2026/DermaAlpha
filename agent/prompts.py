@@ -7,13 +7,31 @@ into the progress comparison prompt so the LLM explains numbers rather than gues
 from dataclasses import dataclass, field
 
 
+# Answers the vision LLM may give when it compares two photos
+PHOTO_VERDICTS = ("better", "same", "worse", "cannot_compare")
+
+
 @dataclass
-class VisualDiff:
-    """Pre-computed visual similarity metrics between two encounter images."""
-    similarity: float           # 0.0 (completely different) → 1.0 (identical)
-    visual_change: float        # 1.0 - similarity
-    change_label: str           # "LOW" | "MODERATE" | "HIGH"
-    contradiction: str | None   # warning string or None
+class PhotoComparison:
+    """Comparison of today's photo with a saved photo from an earlier visit."""
+    previous_date: str
+    similarity: float | None = None     # BioMedCLIP cosine, None if unavailable
+    possibly_mismatched: bool = False   # photos may not show the same area
+    verdict: str = "cannot_compare"     # one of PHOTO_VERDICTS, judged by the LLM
+    changes: str = ""                   # what the LLM saw change
+    conflicts_with_score: bool = False  # verdict and severity scores point opposite ways
+
+    def add_verdict(
+        self, verdict: str, changes: str, previous_severity: float, current_severity: float
+    ) -> None:
+        """Record the LLM's answer and check it against the severity scores."""
+        self.verdict = verdict or "cannot_compare"
+        self.changes = changes
+        delta = current_severity - previous_severity
+        self.conflicts_with_score = (
+            (self.verdict == "better" and delta >= 0.5)
+            or (self.verdict == "worse" and delta <= -0.5)
+        )
 
 
 @dataclass
@@ -165,6 +183,22 @@ Please:
    - Adjust or escalate the treatment plan accordingly
 3. Compare to the most recent encounter and assess progress direction
 4. End with the required JSON block (set "progress" to one of: improving/worsening/stable)
+{photo_comparison_note}"""
+
+# Added to FOLLOW_UP_PROMPT when a photo from an earlier visit is available
+PHOTO_COMPARISON_NOTE = """
+── PHOTO COMPARISON ─────────────────────────────────────────────────────────
+Two photos are attached. PHOTO 1 was taken on {previous_date}. PHOTO 2 was taken today.
+- Base the diagnosis and severity score on PHOTO 2 only.
+- Compare them for redness, number of lesions, size of the affected area and scaling or crusting.
+- Ignore differences caused by lighting, distance, angle or image quality.
+- If they show different body areas, or either is too unclear, do not guess: answer "cannot_compare".
+- Judge only what is visible. Do not assume the skin improved because it was treated.
+{mismatch_note}
+Add these two keys to the JSON block:
+  "photo_verdict": "better" | "same" | "worse" | "cannot_compare"  (the skin in PHOTO 2 compared with PHOTO 1)
+  "photo_changes": "one or two plain sentences on what visibly changed, or why they cannot be compared"
+─────────────────────────────────────────────────────────────────────────────
 """
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -237,8 +271,8 @@ Write a 4-5 sentence progress note that:
 1. States clearly whether the condition is {severity_direction} — cite the exact severity numbers
 2. Explicitly states whether the previous treatment worked or failed and why
 3. Gives a clear updated treatment recommendation based on effectiveness
-4. References the visual similarity finding if an image was available
-5. If a CONTRADICTION was detected, flag it clearly and suggest the patient verify with a clinician
+4. Mentions what the photo comparison showed, if one was made
+5. If a CONFLICT or WARNING is listed above, says so clearly and suggests checking with a clinician
 6. Uses plain, empathetic language a patient can understand
 
 Do NOT guess or re-derive numbers. Use only the pre-computed metrics above.
@@ -280,36 +314,18 @@ You can type your answers in free text — no need to follow the numbered format
 # Helper functions to build populated prompts
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _classifier_note(classifier_result: dict | None) -> str:
-    """Format a classifier result block to inject into prompts."""
-    if not classifier_result:
-        return ""
-    preds = classifier_result.get("predictions", [])
-    if not preds:
-        return ""
-    lines = ", ".join(
-        f"{p['label']} ({p['score']}%)" for p in preds[:3]
-    )
-    return (
-        f"\nAI PRE-SCREENING (automated image classifier — treat as hints, "
-        f"not final diagnoses): {lines}\n"
-    )
-
-
 def build_first_encounter_prompt(
     complaint: str,
     medical_history: str,
     has_image: bool,
-    classifier_result: dict | None = None,
 ) -> str:
     image_note = (
         "An image of the affected area has been provided. Please analyze it carefully."
         if has_image
         else "No image was provided. Please base your assessment on the description alone."
     )
-    classifier_note = _classifier_note(classifier_result)
     return FIRST_ENCOUNTER_PROMPT.format(
-        complaint=complaint + classifier_note,
+        complaint=complaint,
         medical_history=medical_history or "Not provided.",
         image_note=image_note,
     )
@@ -319,8 +335,8 @@ def build_follow_up_prompt(
     complaint: str,
     past_encounters: list,
     has_image: bool,
-    classifier_result: dict | None = None,
     latest_treatment: str | None = None,
+    photo_comparison: PhotoComparison | None = None,
 ) -> str:
     image_note = (
         "An image of the current condition has been provided. Please analyze it carefully."
@@ -344,34 +360,51 @@ def build_follow_up_prompt(
         history_blocks.append(block)
 
     history_block = "\n".join(history_blocks) if history_blocks else "No relevant past encounters found."
-    classifier_note = _classifier_note(classifier_result)
     treatment_text = latest_treatment.strip()[:400] if latest_treatment else "None documented for previous visit."
 
+    photo_comparison_note = ""
+    if photo_comparison:
+        photo_comparison_note = PHOTO_COMPARISON_NOTE.format(
+            previous_date=photo_comparison.previous_date,
+            mismatch_note=(
+                "- An automatic check suggests these photos may not show the same area. "
+                "Confirm that they do before comparing them.\n"
+                if photo_comparison.possibly_mismatched else ""
+            ),
+        )
+
     return FOLLOW_UP_PROMPT.format(
-        complaint=complaint + classifier_note,
+        complaint=complaint,
         image_note=image_note,
         history_block=history_block,
         latest_treatment=treatment_text,
+        photo_comparison_note=photo_comparison_note,
     )
 
 
-def _build_visual_evidence_block(visual_diff) -> str:
-    """Format the visual similarity section for injection into the prompt."""
-    if visual_diff is None:
-        return "── VISUAL COMPARISON ─────────────────────────────────────────────────────────\nNo image available for one or both visits — visual comparison skipped.\n─────────────────────────────────────────────────────────────────────────────────"
+def _build_visual_evidence_block(comparison: PhotoComparison | None) -> str:
+    """Format the photo comparison for the progress note prompt."""
+    rule = "─" * 81
+    if comparison is None:
+        return f"── PHOTO COMPARISON {'─' * 62}\nNot available. Do not describe any change between photos.\n{rule}"
 
+    verdict = {
+        "better": "The skin looks better",
+        "same": "No clear visible change",
+        "worse": "The skin looks worse",
+        "cannot_compare": "The photos could not be compared. Do not describe any change between them",
+    }[comparison.verdict]
     lines = [
-        "── OBJECTIVE VISUAL EVIDENCE (BioMedCLIP image analysis) ────────────────────",
-        f"Visual similarity score  : {visual_diff.similarity:.3f} / 1.000",
-        f"Visual change magnitude  : {visual_diff.change_label}  ({visual_diff.visual_change:.1%} change)",
-        "  (1.0 = images identical, 0.0 = completely different)",
+        f"── PHOTO COMPARISON (today vs {comparison.previous_date}) {'─' * 38}",
+        f"Result  : {verdict}",
     ]
-
-    if visual_diff.contradiction:
-        lines.append("")
-        lines.append(f"⚠  {visual_diff.contradiction}")
-
-    lines.append("─────────────────────────────────────────────────────────────────────────────────")
+    if comparison.changes:
+        lines.append(f"Details : {comparison.changes}")
+    if comparison.possibly_mismatched:
+        lines.append("WARNING : The two photos may not show the same area, so treat this comparison with caution.")
+    if comparison.conflicts_with_score:
+        lines.append("CONFLICT: The photos and the severity scores point in opposite directions.")
+    lines.append(rule)
     return "\n".join(lines)
 
 
@@ -379,7 +412,7 @@ def build_progress_comparison_prompt(
     previous_encounter,
     current_analysis,
     clinical_diff=None,     # ClinicalDiff | None
-    visual_diff=None,       # VisualDiff | None
+    photo_comparison: PhotoComparison | None = None,
 ) -> str:
     from datetime import datetime
     current_date = datetime.now().strftime("%Y-%m-%d")
@@ -399,7 +432,7 @@ def build_progress_comparison_prompt(
     if clinical_diff is None:
         return PROGRESS_COMPARISON_PROMPT.format(**base_args)
 
-    visual_evidence_block = _build_visual_evidence_block(visual_diff)
+    visual_evidence_block = _build_visual_evidence_block(photo_comparison)
 
     return PROGRESS_COMPARISON_WITH_DIFF_PROMPT.format(
         **base_args,

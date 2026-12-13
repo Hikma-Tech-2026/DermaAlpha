@@ -13,7 +13,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from agent.prompts import SYSTEM_PROMPT
+from agent.prompts import PHOTO_VERDICTS, SYSTEM_PROMPT
 from config import Settings
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,19 @@ class AnalysisResult(BaseModel):
     treatment_plan: str = ""
     urgent: bool = False
     progress: str = "first_encounter"
+    photo_verdict: str = ""     # one of PHOTO_VERDICTS, or "" if no comparison was made
+    photo_changes: str = ""     # what visibly changed between the two photos
+
+    @field_validator("photo_verdict", mode="before")
+    @classmethod
+    def validate_photo_verdict(cls, v) -> str:
+        v = str(v or "").strip().lower().replace(" ", "_")
+        return v if v in PHOTO_VERDICTS else ""
+
+    @field_validator("photo_changes", mode="before")
+    @classmethod
+    def validate_photo_changes(cls, v) -> str:
+        return v.strip() if isinstance(v, str) else ""
 
     @field_validator("severity_score")
     @classmethod
@@ -128,24 +141,45 @@ class MedicalAnalyzer:
 
     # ── Public interface ──────────────────────────────────────────────────────
 
+    @property
+    def supports_photo_comparison(self) -> bool:
+        """Whether this backend can be shown two labelled photos in one request."""
+        return self.mode in {"gemini", "api"}
+
     def analyze(
         self,
         prompt: str,
         image_data_uri: Optional[str] = None,
         max_new_tokens: int = 1500,
+        previous_image_data_uri: Optional[str] = None,
     ) -> AnalysisResult:
+        if previous_image_data_uri and not (image_data_uri and self.supports_photo_comparison):
+            raise ValueError("Photo comparison needs a current photo and the gemini or api backend")
+
         if self.mode == "ollama":
             raw = self._call_ollama(prompt, image_data_uri, max_new_tokens)
         elif self.mode == "gemini":
-            raw = self._call_gemini(prompt, image_data_uri, max_new_tokens)
+            raw = self._call_gemini(prompt, image_data_uri, max_new_tokens, previous_image_data_uri)
         elif self.mode == "api":
-            raw = self._call_hf_api(prompt, image_data_uri, max_new_tokens)
+            raw = self._call_hf_api(prompt, image_data_uri, max_new_tokens, previous_image_data_uri)
         elif self.mode == "local":
             raw = self._call_local(prompt, image_data_uri, max_new_tokens)
         else:
             raise RuntimeError(f"Unknown inference mode: {self.mode}")
 
         return self._parse_response(raw)
+
+    @staticmethod
+    def _labelled_photos(
+        current: Optional[str], previous: Optional[str]
+    ) -> list[tuple[Optional[str], str]]:
+        """Return (label, data_uri) pairs. Labels are only needed to tell two photos apart."""
+        if previous and current:
+            return [
+                ("PHOTO 1 - PREVIOUS VISIT:", previous),
+                ("PHOTO 2 - TODAY:", current),
+            ]
+        return [(None, current)] if current else []
 
     # ── Ollama backend ────────────────────────────────────────────────────────
 
@@ -211,6 +245,7 @@ class MedicalAnalyzer:
         prompt: str,
         image_data_uri: Optional[str],
         max_new_tokens: int,
+        previous_image_data_uri: Optional[str] = None,
     ) -> str:
         import base64
         from google import genai
@@ -218,8 +253,10 @@ class MedicalAnalyzer:
 
         parts = [types.Part(text=f"{SYSTEM_PROMPT}\n\n{prompt}")]
 
-        if image_data_uri and "," in image_data_uri:
-            header, b64 = image_data_uri.split(",", 1)
+        for label, uri in self._labelled_photos(image_data_uri, previous_image_data_uri):
+            if label:
+                parts.append(types.Part(text=label))
+            header, b64 = uri.split(",", 1)
             mime_type = "image/jpeg"
             if "image/png"  in header: mime_type = "image/png"
             elif "image/webp" in header: mime_type = "image/webp"
@@ -260,12 +297,15 @@ class MedicalAnalyzer:
         prompt: str,
         image_data_uri: Optional[str],
         max_new_tokens: int,
+        previous_image_data_uri: Optional[str] = None,
     ) -> str:
         if image_data_uri:
-            content = [
-                {"type": "image_url", "image_url": {"url": image_data_uri}},
-                {"type": "text", "text": prompt},
-            ]
+            content = []
+            for label, uri in self._labelled_photos(image_data_uri, previous_image_data_uri):
+                if label:
+                    content.append({"type": "text", "text": label})
+                content.append({"type": "image_url", "image_url": {"url": uri}})
+            content.append({"type": "text", "text": prompt})
         else:
             content = prompt
 
@@ -346,4 +386,6 @@ class MedicalAnalyzer:
             treatment_plan=structured.get("treatment_plan", ""),
             urgent=structured.get("urgent", False),
             progress=structured.get("progress", "first_encounter"),
+            photo_verdict=structured.get("photo_verdict"),
+            photo_changes=structured.get("photo_changes"),
         )

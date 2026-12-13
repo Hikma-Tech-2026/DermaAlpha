@@ -17,10 +17,11 @@ It is the system-building companion to our scoping review:
 
 1. **Input:** the patient's complaint, a short intake form and an optional skin photo.
 2. **Encoding:** the encounter text is embedded with a biomedical sentence model (S-PubMedBert-MS-MARCO, 768-d) and the photo with BioMedCLIP (512-d).
-3. **Memory:** every encounter (diagnosis, severity, condition tags, treatment plan, drug tags, image vector) is stored in a Pinecone vector index keyed by patient ID.
+3. **Memory:** every encounter (diagnosis, severity, condition tags, treatment plan, drug tags, and the image vector if the patient agreed to save the photo) is stored in a Pinecone vector index keyed by patient ID.
 4. **Follow-up reasoning** (returning patients only):
    - **Clinical change metrics:** severity change in points and percent, direction, and resolved, new or persistent conditions, computed deterministically.
-   - **Visual similarity check:** BioMedCLIP cosine similarity between the two photos, with rules that flag contradictions between the image and the severity change.
+   - **Photo comparison:** if the patient agreed to save an earlier photo, Gemini sees the old and new photos together and judges whether the skin looks better, the same or worse. A conflict with the severity scores is flagged.
+   - **Comparability check:** BioMedCLIP cosine similarity warns when the two photos may not show the same area. It does not measure improvement, and its threshold is provisional.
    - **Last prescribed treatment:** injected into the prompt so the model must say whether it worked.
 5. **LLM (Gemini 2.5 Flash):** call 1 produces the assessment (diagnosis, differentials, severity on a 1–10 rubric, treatment plan). Call 2 writes a progress note that explains the pre-computed metrics rather than inventing numbers.
 6. **Output:** web report, treatment-progress verdict, severity trend chart and a downloadable PDF. A voice avatar ("Dr. Alpha", Edge TTS) can read the results aloud.
@@ -69,8 +70,7 @@ It is the system-building companion to our scoping review:
 | LLM | Google Gemini 2.5 Flash (Ollama and MedGemma backends also supported) |
 | Patient memory | Pinecone (serverless, cosine, 768-d) |
 | Text embeddings | `pritamdeka/S-PubMedBert-MS-MARCO` |
-| Image embeddings | Microsoft BioMedCLIP |
-| Lesion hints | ViT skin-disease classifier (Hugging Face) |
+| Photo comparability check | Microsoft BioMedCLIP |
 | Voice | Edge TTS (Microsoft neural voices) |
 | Reports | ReportLab PDF |
 
@@ -94,12 +94,13 @@ cp .env.example .env              # then fill in GEMINI_API_KEY and PINECONE_API
 ```bash
 python app.py                     # http://localhost:5000
 ```
+The models load in the background when the server starts (about 20–60 seconds, longer on the first run while they download). Set `FLASK_DEBUG=1` in `.env` for auto-reload while coding; debug mode only listens on this computer.
 
 **Run (Linux server):**
 ```bash
 gunicorn -w 1 -b 0.0.0.0:5000 --timeout 180 app:app
 ```
-Use a single worker, because each worker loads its own copy of the models. The long timeout is needed because an analysis takes 20–60 seconds.
+`gunicorn.conf.py` is picked up automatically and loads the models at start-up. Use a single worker, because each worker loads its own copy of the models. The long timeout is needed because an analysis takes 20–60 seconds.
 
 A command-line version is also available: `python main.py`.
 
@@ -115,12 +116,12 @@ agent/
   medical_analyzer.py   LLM backends (Gemini / Ollama / HF) and response parsing
   memory_manager.py     Pinecone storage, retrieval, condition chains, drug tags
   prompts.py            Prompt templates and clinical change metrics
-  visual_embedder.py    BioMedCLIP embeddings and the visual similarity check
-  lesion_classifier.py  Auxiliary image classifier (hints only)
+  visual_embedder.py    BioMedCLIP embeddings and the photo comparability check
   derma_agent.py        CLI state machine
 utils/
   report_generator.py   PDF reports
   image_utils.py        Image loading and resizing
+  photo_store.py        Photos saved with consent for before/after comparison
 templates/, static/     Web UI and avatar assets
 ```
 
@@ -131,6 +132,8 @@ templates/, static/     Web UI and avatar assets
 - Shown on a single simulated patient; no clinical validation yet.
 - Severity is an LLM-assigned score, not a validated clinical scale, and the thresholds are heuristics.
 - "Treatment-aware" means conditioning on the previously recommended plan, not on logged medication use.
+- Photo comparison depends on both photos showing the same area in similar light, and has not been tested against dermatologist ratings. It needs the `gemini` or `api` backend.
+- Photos are kept only if the patient ticks the box. They are stored unencrypted on the server in `PATIENT_PHOTO_DIR` (default `~/.dermaalpha/patient_photos`); delete a patient's folder there to remove them.
 - Patient photos are sent to the Gemini API and encounter records are stored in Pinecone, so do not use real patient data without the appropriate approvals.
 
 Next step: collect a longitudinal, treatment-annotated multi-visit dataset to validate the approach.

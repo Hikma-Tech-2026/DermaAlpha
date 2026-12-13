@@ -291,17 +291,6 @@ def generate_encounter_pdf(encounter_data: dict) -> bytes:
             f'<b>Differential Diagnoses:</b>  {diff_str}', SMALL))
         elems.append(Spacer(1, 4))
 
-    # Lesion classifier
-    lc = encounter_data.get("lesion_classification")
-    if lc and isinstance(lc, dict):
-        preds = lc.get("predictions", [])
-        if preds:
-            preds_str = "   |   ".join(
-                f"{p['label']} ({p['score']}%)" for p in preds[:3])
-            elems.append(Paragraph(
-                f'<b>AI Pre-Classifier:</b>  {preds_str}', SMALL))
-            elems.append(Spacer(1, 4))
-
     elems.append(Spacer(1, 4))
 
     # ── ④ Chief Complaint ──────────────────────────────────────────────────────

@@ -1005,9 +1005,7 @@ body::before {
 }
 .tag--drug::before { content: '💊 '; font-size: 10px; }
 
-/* ── 24. Lesion Classifier Card ──────────────────────────────────────────── */
-.classifier-card { border-color: rgba(14, 165, 233, 0.3); }
-
+/* ── 24. Small badge used in card titles ─────────────────────────────────── */
 .classifier-badge {
   margin-left: auto;
   background: rgba(14, 165, 233, 0.12);
@@ -1020,46 +1018,18 @@ body::before {
   letter-spacing: 0.05em;
 }
 
-.classifier-predictions {
-  display: flex; flex-direction: column; gap: var(--space-3);
-  margin-top: var(--space-2);
-}
-
-.classifier-bar-row {
-  display: flex; align-items: center; justify-content: space-between;
-  margin-bottom: 4px;
-}
-
-.classifier-label {
-  font-size: 13px; color: var(--text-muted); font-weight: 500;
-}
-.classifier-label--top {
-  color: var(--text-main); font-weight: 600;
-}
-
-.classifier-score {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 12px; font-weight: 600; color: var(--primary);
-}
-
-.classifier-track {
-  height: 6px;
+/* ── 25. Photo consent & comparison ──────────────────────────────────────── */
+.photo-consent {
+  display: flex; align-items: flex-start; gap: var(--space-3);
+  margin-top: var(--space-3); padding: var(--space-3) var(--space-4);
   background: var(--bg-elevated);
-  border-radius: var(--r-full);
-  overflow: hidden;
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  font-size: 12px; line-height: 1.6; color: var(--text-muted);
+  cursor: pointer;
 }
+.photo-consent strong { color: var(--text-main); font-weight: 600; }
+.photo-consent input { width: 16px; height: 16px; margin-top: 2px; flex-shrink: 0; accent-color: var(--accent); }
 
-.classifier-fill {
-  height: 100%;
-  background: var(--border);
-  border-radius: var(--r-full);
-  transition: width 0.6s var(--ease-out);
-}
-.classifier-fill--top {
-  background: linear-gradient(90deg, var(--primary-dark), var(--primary));
-}
-
-/* ── 25. Visual Similarity Panel ─────────────────────────────────────────── */
 .visual-sim-header {
   display: flex; align-items: center; gap: var(--space-2);
   font-size: 12px; font-weight: 700; color: var(--text-label);
@@ -1081,29 +1051,6 @@ body::before {
 
 .visual-sim-label {
   font-size: 12px; color: var(--text-muted); font-weight: 500;
-}
-
-.visual-sim-value {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 18px; font-weight: 700; color: var(--text-main);
-}
-
-.visual-sim-track-wrap {
-  display: flex; align-items: center; gap: var(--space-3);
-}
-
-.visual-sim-track {
-  flex: 1; height: 8px;
-  background: var(--bg-card);
-  border-radius: var(--r-full);
-  overflow: hidden;
-  border: 1px solid var(--border);
-}
-
-.visual-sim-bar {
-  height: 100%;
-  border-radius: var(--r-full);
-  transition: width 0.8s var(--ease-out), background 0.4s;
 }
 
 .visual-sim-change-tag {

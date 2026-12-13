@@ -45,6 +45,7 @@ class Settings:
     similarity_threshold: float
     log_level: str
     image_cache_dir: Path
+    patient_photo_dir: Path
     max_image_dim: int
 
 
@@ -100,6 +101,9 @@ def load_settings() -> Settings:
         similarity_threshold=similarity_threshold,
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         image_cache_dir=Path(os.getenv("IMAGE_CACHE_DIR", "./image_cache")),
+        patient_photo_dir=Path(
+            os.getenv("PATIENT_PHOTO_DIR") or Path.home() / ".dermaalpha" / "patient_photos"
+        ),
         max_image_dim=max_image_dim,
     )
 

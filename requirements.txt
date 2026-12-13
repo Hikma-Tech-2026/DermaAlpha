@@ -10,12 +10,12 @@ pinecone>=3.2.0
 # ── Embeddings & auxiliary vision models ──────────────────────────────────────
 sentence-transformers>=2.7.0  # S-PubMedBert-MS-MARCO text embeddings (pulls in torch)
 torch>=2.3.0
-transformers>=4.41.0          # lesion pre-classifier
+transformers>=4.41.0          # text encoder used by both embedding models
 open_clip_torch>=2.24.0       # BioMedCLIP image embeddings
 timm>=0.9.0
 
 # ── Speech & reports ──────────────────────────────────────────────────────────
-edge-tts>=6.1.0               # /api/tts avatar voice
+edge-tts>=7.4.2               # /api/tts avatar voice (Microsoft rejects older versions: if speech fails with 403, upgrade this)
 reportlab>=4.0.0              # PDF encounter reports
 
 # ── CLI / UX ──────────────────────────────────────────────────────────────────
